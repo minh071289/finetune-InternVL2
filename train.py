@@ -36,7 +36,7 @@ def set_seed(seed=42):
     torch.cuda.manual_seed_all(seed)
 
 
-set_seed(42)
+set_seed(42+0)
 
 def get_config_path_from_argv(default="internvl_config.yaml"):
     for idx, arg in enumerate(sys.argv):
