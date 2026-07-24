@@ -198,6 +198,42 @@ def count_named_parameters(model, prefixes):
     )
 
 
+def apply_mode_gated_trajectory_trainability(model):
+    if not getattr(model, "trajectory_enabled", False):
+        return {}
+
+    mode = getattr(model, "trajectory_fusion_mode", None)
+    policy = {
+        "cls_add": {
+            "trajectory_backbone": True,
+            "trajectory_cls_head": True,
+            "trajectory_token_projector": False,
+        },
+        "concat": {
+            "trajectory_backbone": True,
+            "trajectory_cls_head": False,
+            "trajectory_token_projector": True,
+        },
+        "dual": {
+            "trajectory_backbone": True,
+            "trajectory_cls_head": True,
+            "trajectory_token_projector": True,
+        },
+    }
+    if mode not in policy:
+        raise ValueError(f"Unsupported trajectory fusion mode for trainability policy: {mode}")
+
+    applied = {}
+    for module_name, trainable in policy[mode].items():
+        module = getattr(model, module_name, None)
+        if module is None:
+            applied[module_name] = None
+            continue
+        module.requires_grad_(trainable)
+        applied[module_name] = trainable
+    return applied
+
+
 def compute_sequence_loss(logits, labels, loss_mode: str, label_smoothing: float):
     shifted_logits = logits[..., :-1, :].contiguous()
     shifted_labels = labels[..., 1:].contiguous().to(shifted_logits.device)
@@ -475,11 +511,14 @@ def train_model(model, tokenizer, train_loader, val_loader, val_loader_with_shuf
     logger.info(f"Total params: {sum(p.numel() for p in model.parameters())}")
     logger.info(f"Trainable params: {sum(p.numel() for p in model.parameters() if p.requires_grad)}")
     logger.info(
-        "Training config: loss_mode=%s, label_smoothing=%.3f, accum_steps=%s, weight_decay=%s",
+        "Training config: loss_mode=%s, label_smoothing=%.3f, accum_steps=%s, weight_decay=%s, lora_lr=%s, bridge_lr=%s, trajectory_lr=%s",
         loss_mode,
         label_smoothing,
         accum_steps,
         weight_decay,
+        lora_lr,
+        bridge_lr,
+        trajectory_lr,
     )
 
     param_groups = build_optimizer_param_groups(
@@ -549,7 +588,8 @@ def train_model(model, tokenizer, train_loader, val_loader, val_loader_with_shuf
         optimizer.zero_grad()
 
         accumulated_loss_for_log = 0.0
-        set_seed(42 + epoch)
+        set_seed(42)
+        logger.info("Epoch seed fixed | epoch=%s | seed=42", epoch + 1)
         batch_iterator = iter(train_loader)
         train_loader.collate_fn.log_token_stats = False
 
@@ -707,10 +747,18 @@ if __name__ == "__main__":
                 model,
                 ("trajectory_backbone", "trajectory_cls_head", "trajectory_token_projector"),
             )
+            trajectory_trainability = apply_mode_gated_trajectory_trainability(model)
             logger.info(
                 "Trajectory params attached | mode=%s | total_branch_params=%s",
                 getattr(model, "trajectory_fusion_mode", "disabled"),
                 f"{trajectory_total:,}",
+            )
+            logger.info(
+                "Mode-gated trajectory trainability | mode=%s | backbone=%s | cls_head=%s | token_projector=%s",
+                getattr(model, "trajectory_fusion_mode", "disabled"),
+                trajectory_trainability.get("trajectory_backbone"),
+                trajectory_trainability.get("trajectory_cls_head"),
+                trajectory_trainability.get("trajectory_token_projector"),
             )
 
     logger.info("Applying LoRA...")

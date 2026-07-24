@@ -169,6 +169,39 @@ def test_optimizer_groups_split_lora_bridge_and_trajectory_with_distinct_lrs():
 
 
 @pytest.mark.parametrize(
+    ("mode", "expected_trainable", "expected_frozen"),
+    [
+        ("cls_add", {"trajectory_backbone", "trajectory_cls_head"}, {"trajectory_token_projector"}),
+        ("concat", {"trajectory_backbone", "trajectory_token_projector"}, {"trajectory_cls_head"}),
+        ("dual", {"trajectory_backbone", "trajectory_cls_head", "trajectory_token_projector"}, set()),
+    ],
+)
+def test_mode_gated_trajectory_trainability_controls_optimizer_membership(mode, expected_trainable, expected_frozen):
+    train = _load_train_module()
+    model = _TinyTrainableModel()
+    model.trajectory_enabled = True
+    model.trajectory_fusion_mode = mode
+
+    train.apply_mode_gated_trajectory_trainability(model)
+    grouped = train.build_optimizer_param_groups(
+        model,
+        lora_lr=5e-5,
+        bridge_lr=5e-4,
+        trajectory_lr=5e-4,
+    )
+
+    trajectory_param_ids = {id(param) for param in grouped[0]["params"]}
+    for module_name in expected_trainable:
+        module_params = list(getattr(model, module_name).parameters())
+        assert all(param.requires_grad for param in module_params)
+        assert any(id(param) in trajectory_param_ids for param in module_params)
+    for module_name in expected_frozen:
+        module_params = list(getattr(model, module_name).parameters())
+        assert all(not param.requires_grad for param in module_params)
+        assert all(id(param) not in trajectory_param_ids for param in module_params)
+
+
+@pytest.mark.parametrize(
     ("config_name", "mode"),
     [
         ("internvl_config_traj_cls.yaml", "cls_add"),
@@ -209,11 +242,75 @@ def test_case2_config_targets_low_lora_lr_only():
     assert cfg["training"]["trajectory_learning_rate"] == pytest.approx(5e-4)
 
 
+def test_train_loop_uses_fixed_epoch_seed():
+    source = (ROOT / "train.py").read_text(encoding="utf-8")
+
+    assert "set_seed(42 + epoch)" not in source
+    assert "Epoch seed fixed" in source
+
+
+def test_case3_config_combines_label_smoothing_and_low_lora_lr():
+    cfg = yaml.safe_load((ROOT / "internvl_config_traj_cls_case3_label_smoothing_low_lora.yaml").read_text(encoding="utf-8"))
+
+    assert cfg["trajectory"]["fusion_mode"] == "cls_add"
+    assert cfg["trajectory"]["d_traj"] == 384
+    assert cfg["trajectory"]["num_layers"] == 4
+    assert cfg["trajectory"]["ffn_dim"] == 768
+    assert cfg["data"]["alter_only"] is True
+    assert cfg["training"]["loss_mode"] == "label_smoothing"
+    assert cfg["training"]["label_smoothing"] == pytest.approx(0.10)
+    assert cfg["training"]["lora_learning_rate"] == pytest.approx(5e-5)
+    assert cfg["training"]["bridge_learning_rate"] == pytest.approx(5e-4)
+    assert cfg["training"]["trajectory_learning_rate"] == pytest.approx(5e-4)
+
+
+def test_concat_case3_config_combines_label_smoothing_and_low_lora_lr():
+    cfg = yaml.safe_load((ROOT / "internvl_config_traj_concat_case3_label_smoothing_low_lora.yaml").read_text(encoding="utf-8"))
+
+    assert cfg["trajectory"]["fusion_mode"] == "concat"
+    assert cfg["trajectory"]["d_traj"] == 384
+    assert cfg["trajectory"]["num_layers"] == 4
+    assert cfg["trajectory"]["ffn_dim"] == 768
+    assert cfg["data"]["alter_only"] is True
+    assert cfg["training"]["loss_mode"] == "label_smoothing"
+    assert cfg["training"]["label_smoothing"] == pytest.approx(0.10)
+    assert cfg["training"]["lora_learning_rate"] == pytest.approx(5e-5)
+    assert cfg["training"]["bridge_learning_rate"] == pytest.approx(5e-4)
+    assert cfg["training"]["trajectory_learning_rate"] == pytest.approx(5e-4)
+
+
+def test_concat_case1_config_targets_label_smoothing_only():
+    cfg = yaml.safe_load((ROOT / "internvl_config_traj_concat_case1_label_smoothing.yaml").read_text(encoding="utf-8"))
+
+    assert cfg["trajectory"]["fusion_mode"] == "concat"
+    assert cfg["trajectory"]["d_traj"] == 384
+    assert cfg["trajectory"]["num_layers"] == 4
+    assert cfg["trajectory"]["ffn_dim"] == 768
+    assert cfg["data"]["alter_only"] is True
+    assert cfg["training"]["loss_mode"] == "label_smoothing"
+    assert cfg["training"]["label_smoothing"] == pytest.approx(0.10)
+    assert cfg["training"]["lora_learning_rate"] == pytest.approx(2e-4)
+    assert cfg["training"]["bridge_learning_rate"] == pytest.approx(5e-4)
+    assert cfg["training"]["trajectory_learning_rate"] == pytest.approx(5e-4)
+
+
 @pytest.mark.parametrize(
     ("notebook_name", "config_name"),
     [
         ("run_qformer_cls_case1_label_smoothing.ipynb", "internvl_config_traj_cls_case1_label_smoothing.yaml"),
         ("run_qformer_cls_case2_low_lora_lr.ipynb", "internvl_config_traj_cls_case2_low_lora_lr.yaml"),
+        (
+            "run_qformer_cls_case3_label_smoothing_low_lora.ipynb",
+            "internvl_config_traj_cls_case3_label_smoothing_low_lora.yaml",
+        ),
+        (
+            "run_qformer_concat_case3_label_smoothing_low_lora.ipynb",
+            "internvl_config_traj_concat_case3_label_smoothing_low_lora.yaml",
+        ),
+        (
+            "run_qformer_concat_case1_label_smoothing.ipynb",
+            "internvl_config_traj_concat_case1_label_smoothing.yaml",
+        ),
     ],
 )
 def test_new_cls_case_notebooks_point_to_expected_branch_and_config(notebook_name, config_name):
@@ -225,6 +322,8 @@ def test_new_cls_case_notebooks_point_to_expected_branch_and_config(notebook_nam
 
     assert 'TARGET_BRANCH = "feature/trajectory-qformer-restore-779"' in cell0
     assert f'CONFIG_PATH = "{config_name}"' in cell0
+    if "case3" in notebook_name:
+        assert "TARGET_COMMIT" not in cell0
     assert 'subprocess.run(["git", "fetch", "origin", TARGET_BRANCH], check=True)' in cell1
     assert 'subprocess.run(["git", "checkout", "-B", TARGET_BRANCH, f"origin/{TARGET_BRANCH}"], check=True)' in cell1
     assert 'cmd = ["python", "train.py", "--config", CONFIG_PATH]' in train_cell
